@@ -1,0 +1,62 @@
+name: Generate British English vocabulary audio
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - index.html
+      - .github/workflows/science-audio.yml
+permissions:
+  contents: write
+concurrency:
+  group: science-audio
+  cancel-in-progress: false
+jobs:
+  generate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install edge-tts
+      - name: Generate missing MP3 files
+        run: |
+          python - <<'PY'
+          import asyncio, json, pathlib, re, edge_tts
+          h=pathlib.Path('index.html').read_text()
+          decoder=json.JSONDecoder()
+          words=[]
+          for marker in ('const WORDS=', 'WORDS.push(...'):
+              for m in re.finditer(re.escape(marker),h):
+                  rows,_=decoder.raw_decode(h[m.end():].lstrip())
+                  words.extend(rows)
+          assert words
+          out=pathlib.Path('audio')
+          out.mkdir(exist_ok=True)
+          texts=sorted({r[k] for r in words for k in ('w','sentence') if r.get(k)})
+          async def main():
+              for t in texts:
+                  p=out/(t.encode().hex()+'.mp3')
+                  if len(p.name.encode())>240:
+                      continue
+                  if p.exists() and p.stat().st_size>0:
+                      continue
+                  for attempt in range(4):
+                      try:
+                          await edge_tts.Communicate(t,'en-GB-SoniaNeural').save(str(p)+'.tmp')
+                          pathlib.Path(str(p)+'.tmp').replace(p)
+                          break
+                      except Exception:
+                          if attempt==3: raise
+                          await asyncio.sleep(2**attempt)
+          asyncio.run(main())
+          PY
+      - name: Commit audio
+        run: |
+          git config user.name github-actions
+          git config user.email github-actions@users.noreply.github.com
+          git add audio
+          if ! git diff --cached --quiet; then
+            git commit -m "Generate British English science audio"
+            git push
+          fi
