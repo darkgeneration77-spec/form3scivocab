@@ -1,4 +1,5 @@
-name: Generate British English vocabulary audio
+name: Generate science vocabulary MP3
+
 on:
   workflow_dispatch:
   push:
@@ -6,78 +7,87 @@ on:
     paths:
       - index.html
       - .github/workflows/science-audio.yml
+
 permissions:
   contents: write
+
 concurrency:
-  group: science-audio
-  cancel-in-progress: false
+  group: science-vocabulary-mp3
+  cancel-in-progress: true
+
 jobs:
   generate:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
-      - run: pip install edge-tts gTTS
-      - name: Generate vocabulary MP3
+          python-version: '3.12'
+      - name: Install British English voice and encoder
+        run: |
+          python -m pip install piper-tts==1.4.1
+          python -m piper.download_voices en_GB-alba-medium --data-dir "$RUNNER_TEMP"
+          sudo apt-get update -qq
+          sudo apt-get install -y ffmpeg
+      - name: Generate and check MP3 clips
         run: |
           python - <<'PY'
-          import asyncio, json, pathlib, re, edge_tts
-          from gtts import gTTS
-          h=pathlib.Path('index.html').read_text(encoding='utf-8')
-          words=[]
-          for m in re.finditer(r'const WORDS=|WORDS\.push\(\.\.\.',h):
-              rows,_=json.JSONDecoder().raw_decode(h[m.end():].lstrip())
-              words.extend(rows)
-          texts=sorted({r['w'] for r in words if r.get('w')})
-          assert texts
-          out=pathlib.Path('audio')
-          out.mkdir(exist_ok=True)
-          failures=[]
-          async def main():
-              for i,t in enumerate(texts,1):
-                  p=out/(t.encode().hex()+'.mp3')
-                  if p.exists() and p.stat().st_size>0: continue
-                  tmp=p.with_suffix('.tmp')
-                  try:
-                      await asyncio.wait_for(edge_tts.Communicate(t,'en-GB-SoniaNeural').save(str(tmp)),timeout=15)
-                  except Exception as e:
-                      print('Edge failed:',t,str(e),flush=True)
-                      try:
-                          await asyncio.to_thread(gTTS(text=t,lang='en',tld='co.uk',timeout=10).save,str(tmp))
-                      except Exception as e:
-                          failures.append(t)
-                          print('Fallback failed:',t,str(e),flush=True)
-                          tmp.unlink(missing_ok=True)
-                          if len(failures)>=10 and i<=15: break
-                          continue
-                  if tmp.exists() and tmp.stat().st_size>0: tmp.replace(p)
-                  print(i,len(texts),t,flush=True)
-              print('Expected:',len(texts),'Generated:',len(list(out.glob('*.mp3'))),'Failures:',failures,flush=True)
-          asyncio.run(main())
+          import io
+          import json
+          import os
+          import re
+          import subprocess
+          import wave
+          from pathlib import Path
+
+          from piper import PiperVoice
+
+          html = Path("index.html").read_text(encoding="utf-8")
+          arrays = re.findall(
+              r"^const WORDS=(\[.*\]);$|^WORDS\.push\(\.\.\.(\[.*\])\);$",
+              html,
+              re.MULTILINE,
+          )
+          words = [entry for first, extra in arrays for entry in json.loads(first or extra)]
+          if not words:
+              raise RuntimeError("No vocabulary found in index.html")
+          terms = {entry["w"] for entry in words if entry["w"].strip()}
+          sentences = {entry["sentence"] for entry in words if entry["sentence"].strip()}
+          audio = Path("audio")
+          audio.mkdir(exist_ok=True)
+          model = Path(os.environ["RUNNER_TEMP"]) / "en_GB-alba-medium.onnx"
+          voice = PiperVoice.load(str(model))
+          generated = 0
+
+          for phrase in sorted(terms | sentences):
+              target = audio / (phrase.encode("utf-8").hex() + ".mp3")
+              if target.is_file() and target.stat().st_size > 128:
+                  continue
+              wav = io.BytesIO()
+              with wave.open(wav, "wb") as wav_file:
+                  voice.synthesize_wav(phrase, wav_file)
+              pending = target.with_suffix(".tmp.mp3")
+              subprocess.run(
+                  ["ffmpeg", "-v", "error", "-y", "-i", "pipe:0", "-c:a", "libmp3lame",
+                   "-b:a", "48k", str(pending)],
+                  input=wav.getvalue(),
+                  check=True,
+              )
+              if pending.stat().st_size <= 128:
+                  raise RuntimeError(f"Invalid MP3 for {phrase!r}")
+              pending.replace(target)
+              generated += 1
+
+          print(f"{len(terms)} terms and {len(sentences)} example sentences covered. Generated {generated} MP3 clips.")
           PY
-      - name: Commit available MP3 files
+      - name: Commit generated audio
         run: |
-          git config user.name github-actions
-          git config user.email github-actions@users.noreply.github.com
-          git add audio
-          if ! git diff --cached --quiet; then
-            git commit -m "Generate British English science audio"
-            git pull --rebase origin main
-            git push origin HEAD:main
+          git add audio/
+          if git diff --cached --quiet; then
+            exit 0
           fi
-      - name: Verify coverage
-        run: |
-          python - <<'PY'
-          import json,pathlib,re
-          h=pathlib.Path('index.html').read_text()
-          words=set()
-          for m in re.finditer(r'const WORDS=|WORDS\.push\(\.\.\.',h):
-              rows,_=json.JSONDecoder().raw_decode(h[m.end():].lstrip())
-              words.update(r['w'] for r in rows if r.get('w'))
-          missing=[w for w in words if not pathlib.Path('audio',w.encode().hex()+'.mp3').is_file()]
-          print('Missing:',len(missing),missing)
-          assert not missing, 'Audio coverage incomplete; rerun workflow'
-          PY
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'Generate British English science vocabulary MP3s'
+          git push origin HEAD:main
